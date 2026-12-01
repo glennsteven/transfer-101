@@ -282,7 +282,7 @@ func TestPostgresDispatchLateEvidenceCannotOverwriteFinal(t *testing.T) {
 func TestPostgresDispatchTimeoutAndCancellationAfterBankCommit(t *testing.T) {
 	for _, fault := range []string{"timeout", "canceled"} {
 		t.Run(fault, func(t *testing.T) {
-			f := postgres(t, true)
+			f := funded(t, 1000)
 			bankDB, _ := testdb.MockBank(t)
 			c := networkProvider(t, mockHandler(t, bankDB, "success"))
 			transport := c.http.Transport
@@ -312,6 +312,7 @@ func TestPostgresDispatchTimeoutAndCancellationAfterBankCommit(t *testing.T) {
 			if err != nil || got.Status != "PROCESSING" || got.ProviderReference != created.ProviderReference {
 				t.Fatalf("transport failure finalized/replaced transfer: %v", err)
 			}
+			assertFunds(t, f, 900, 100)
 			var status, reason string
 			if err := bankDB.QueryRowContext(t.Context(), "SELECT status FROM bank_operations WHERE provider_reference=$1", created.ProviderReference).Scan(&status); err != nil || status != "SUCCEEDED" {
 				t.Fatalf("bank had not committed before fault: status=%s error=%v", status, err)

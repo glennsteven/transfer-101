@@ -29,14 +29,19 @@ func DefaultRecoveryOptions() RecoveryOptions {
 	return RecoveryOptions{DBTimeout: 2 * time.Second, Lease: 30 * time.Second, Poll: 500 * time.Millisecond, BaseBackoff: time.Second, MaxBackoff: time.Minute}
 }
 
-type RecoveryWorker struct {
-	db      *sql.DB
-	client  *ProviderClient
-	options RecoveryOptions
-	logger  *slog.Logger
+type recoveryProvider interface {
+	inquiry(ctx context.Context, t Transfer) providerResult
+	submitGuarded(ctx context.Context, t Transfer, epoch string, before time.Time) providerResult
 }
 
-func NewRecoveryWorker(db *sql.DB, client *ProviderClient, options RecoveryOptions) (*RecoveryWorker, error) {
+type RecoveryWorker struct {
+	db       *sql.DB
+	provider recoveryProvider
+	options  RecoveryOptions
+	logger   *slog.Logger
+}
+
+func NewRecoveryWorker(db *sql.DB, provider recoveryProvider, options RecoveryOptions) (*RecoveryWorker, error) {
 	if options.DBTimeout <= 0 || options.DBTimeout > 30*time.Second || options.Lease <= 0 || options.Lease > time.Hour ||
 		options.Poll <= 0 || options.Poll > time.Minute || options.BaseBackoff < time.Microsecond || options.MaxBackoff < options.BaseBackoff || options.MaxBackoff > time.Hour {
 		return nil, errors.New("invalid recovery timeout, lease, polling, or backoff configuration")
@@ -44,7 +49,7 @@ func NewRecoveryWorker(db *sql.DB, client *ProviderClient, options RecoveryOptio
 	if options.jitter == nil {
 		options.jitter = func(cap time.Duration) time.Duration { return cap/2 + time.Duration(random.Int64N(int64(cap-cap/2)+1)) }
 	}
-	return &RecoveryWorker{db: db, client: client, options: options}, nil
+	return &RecoveryWorker{db: db, provider: provider, options: options}, nil
 }
 
 type workClaim struct {
@@ -179,7 +184,7 @@ func (w *RecoveryWorker) authorizeResubmit(ctx context.Context, c *workClaim, ep
 }
 
 func (w *RecoveryWorker) perform(ctx context.Context, c *workClaim) (providerResult, error) {
-	result := w.client.inquiry(ctx, c.Transfer)
+	result := w.provider.inquiry(ctx, c.Transfer)
 	if c.Epoch != "" && result.bankStatus != "" && result.retentionEpoch == "" {
 		return providerResult{outcome: "AMBIGUOUS", reason: "RETENTION_GUARANTEE_MISSING"}, nil
 	}
@@ -202,7 +207,7 @@ func (w *RecoveryWorker) perform(ctx context.Context, c *workClaim) (providerRes
 		}
 		return result, nil
 	}
-	result = w.client.submitGuarded(ctx, c.Transfer, c.Epoch, before)
+	result = w.provider.submitGuarded(ctx, c.Transfer, c.Epoch, before)
 	if result.bankStatus != "" && result.retentionEpoch == "" {
 		return providerResult{outcome: "AMBIGUOUS", reason: "RETENTION_GUARANTEE_MISSING"}, nil
 	}
