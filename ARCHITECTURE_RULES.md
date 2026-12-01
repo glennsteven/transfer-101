@@ -1,216 +1,180 @@
-# Architecture Rules — Transfer-101
+# Architecture Rules for Transfer-101
 
-## 1. Purpose and scope
+## 1. Scope and priorities
 
-Use LoB (Locality of Behavior) to organize features, apply SOLID selectively to code design, and use Clean Architecture dependency boundaries to protect business logic.
+Organize code by feature using Locality of Behavior (LoB). Apply SOLID to responsibilities and dependency boundaries. Prioritize transaction correctness, traceable execution paths, meaningful tests, and simple Go code.
 
-Priorities: transaction correctness, traceable code, meaningful tests, and simplicity. The number of directories, interfaces, or layers is not a measure of quality.
+These rules specify the intended architecture for transfer creation and lookup, funds, dispatch, recovery, reconciliation, and the mock bank. Inspect the active branch, schema, and tests to establish the current implementation before proposing changes.
 
-This document guides implementation and review by developers and coding agents. It does not claim that the repository already follows every rule. Inspect the code, schema, and tests before making changes.
+- Use the Go 1.26+ toolchain defined by the project. Prefer the standard library and the existing PostgreSQL driver. Justify any toolchain or dependency change separately.
+- Refactor one workflow at a time. Preserve API behavior, database contracts, stored data, and operational commands unless the requested change explicitly covers them.
+- Keep related code and tests near their feature. Group files by responsibility within each feature package. Introduce a subpackage when the import boundary or an independent responsibility justifies it.
+- Use concrete types for business values, pure rules, and local components. Create shared packages only when a specific responsibility is shared across features.
 
-- Use Go 1.26 or later, following the project baseline. Do not change the version or add dependencies without a concrete need.
-- Prefer the standard library. Retain the PostgreSQL driver and existing libraries where appropriate.
-- Preserve API contracts, schema, and correct behavior when reorganizing code.
-- Do not rewrite the entire repository merely to standardize its architecture.
+## 2. Responsibilities and dependency direction
 
-## 2. Organize by feature
+| Component | Owns |
+| --- | --- |
+| HTTP handler | Authentication context, request decoding, format validation, and mapping application outcomes to HTTP responses. |
+| Application service | Business validation, workflow decisions, and coordination through explicit dependencies. |
+| Background worker | Scheduling, polling, cancellation, and shutdown. Invoke shared workflows for business decisions and state transitions. |
+| PostgreSQL adapter | Queries, row mapping, database error translation, and atomic operations under the appropriate transaction and lock boundaries. |
+| Provider adapter | HTTP requests and responses, provider JSON, timeout handling, and translation into application outcomes. |
+| Composition root in `cmd` | Configuration and construction of concrete dependencies, services, handlers, and workers. |
 
-The following is an example target structure, not a mandatory list of files:
+Application contracts use business types. HTTP requests, response writers, SQL handles and transactions, and provider wire types belong to their adapters. Validate business invariants in services even when handlers also validate input format.
 
-```text
-cmd/api/main.go
-cmd/worker/main.go          # only if the worker needs a separate executable
-internal/transfer/
-    transfer.go            # types, statuses, business rules
-    service.go             # transfer submission workflow
-    reconcile.go           # reconciliation workflow, when needed
-    handler.go             # inbound HTTP adapter
-    postgres.go            # persistence adapter
-    provider.go            # provider HTTP adapter
-    service_test.go
-    handler_test.go
-    postgres_test.go
-migrations/
-```
+Within one package, file boundaries rely on review and tests. If compiler-enforced boundaries are warranted, place adapters in subpackages such as `internal/transfer/postgres` or `internal/transfer/providerhttp`. Adapters may import the application contracts they implement. The composition root imports both application and adapter packages. Keep that import direction acyclic.
 
-- Keep code and tests that change for the same feature close together.
-- Start with one `transfer` package. Separate files by responsibility.
-- Do not create global `controllers`, `services`, `repositories`, or `entities` directories that split every feature across technical layers.
-- One file per struct, one interface per implementation, and a new DTO at every function boundary are unnecessary.
-- Create shared packages only for actual cross-feature needs. Avoid catch-all `utils`, `common`, or `helpers` packages without a clear responsibility.
-- Split packages when stronger boundaries or independent responsibilities justify it, not simply because the file count increases.
+## 3. Apply SOLID in Go
 
-## 3. Dependency boundaries
-
-Expected relationships:
-
-```text
-HTTP handler / worker -> service -> storage / provider contracts
-Postgres adapter      -> implements storage contract
-HTTP provider adapter -> implements provider contract
-main                  -> constructs and connects dependencies
-```
-
-- Business logic must not accept `http.Request`, `http.ResponseWriter`, `*sql.DB`, `*sql.Tx`, or provider SDK responses as business contracts.
-- Services use business types and small interfaces required by their workflows.
-- Adapters translate external details: SQL, database constraints, provider JSON, HTTP status codes, and network errors.
-- Handlers own transport concerns: decoding, format validation, service calls, and mapping results to HTTP responses.
-- Services still validate business invariants so worker calls cannot bypass those rules.
-- Workers invoke the same business workflows. Do not duplicate status transition rules inside workers.
-- Wire dependencies explicitly through constructors, usually in `main`. Avoid mutable global dependencies, service locators, and DI frameworks.
-
-**Single-package limitation:** separating files does not enforce access boundaries through the compiler. Within one package, these rules rely on design, review, and tests. Do not claim Go enforces the dependency rule merely because code lives in different files.
-
-If boundaries are repeatedly violated, move adapters into subpackages such as `internal/transfer/postgres` and `internal/transfer/providerhttp`. Adapters may import contracts from `transfer`; `transfer` must not import its adapters. `main` imports both. Move the handler into a separate package too if HTTP isolation needs to be enforced through the import graph. Avoid import cycles, and do not introduce packages before this need arises.
-
-## 4. Apply SOLID pragmatically
-
-| Principle | Project rule | Avoid |
+| Principle | Prefer | Avoid |
 | --- | --- | --- |
-| Single Responsibility | Separate business decisions, transport, and persistence according to their reasons to change. | A service that decodes JSON, executes SQL, and writes HTTP responses. |
-| Open/Closed | Use replaceable dependencies at real external boundaries. Change business logic directly when business rules change. | Plugin frameworks, registries, or generic strategies for hypothetical requirements. |
-| Liskov Substitution | Real implementations and fakes must honor the same contract semantics, including errors, idempotency, and cancellation. | Fakes that always succeed or adapters that silently retry transfers without safety guarantees. |
-| Interface Segregation | Keep interfaces as small as their consumers need. Separate inquiry and report capabilities when they differ. | Large provider interfaces that require unsupported methods. |
-| Dependency Inversion | Services depend on the contracts they need; adapters implement those contracts. | Services constructing their own HTTP clients or databases, or depending on concrete adapters. |
+| Single Responsibility | Let each handler, service, and adapter change for its own reasons. | Mixing JSON decoding, balance mutations, and HTTP response writing in one workflow. |
+| Open/Closed | Extend provider or persistence behavior at a real substitution point. Update business rules directly when requirements change. | Plugin registries or strategies for hypothetical integrations. |
+| Liskov Substitution | Require real adapters and fakes to honor the same error, cancellation, idempotency, and outcome semantics. | A provider or fake that converts an ambiguous 504 into a definitive rejection. |
+| Interface Segregation | Define narrow contracts on the consumer side. Recovery needs inquiry and guarded submission. Report readers need report retrieval. | Making recovery depend on report generation, HTTP lifecycle, or provider methods it never uses. |
+| Dependency Inversion | Inject required stores and clients through service constructors. Return concrete service types and wire them explicitly in `cmd`. | Opening a database or creating a provider client inside a service constructor or business method. |
 
-Not every struct needs an interface. Use concrete types for values, pure business rules, and local components that do not need substitution. Do not introduce interfaces merely to wrap methods that forward calls without adding value.
+Use constructor parameters for required dependencies. Pass `context.Context` first on I/O operations and keep it scoped to the call. Inject clocks or ID generators when the workflow or a test needs control over them. Describe operations with meaningful contracts such as atomic claim or conditional finalization. Keep multi-table updates within the adapter transaction that owns the atomic operation. Avoid generic CRUD repositories, redundant forwarding interfaces, service locators, mutable globals, and DI frameworks.
 
-## 5. Contracts and dependency injection
+## 4. Funds example and PostgreSQL models
 
-Define contracts on the consumer side. This example illustrates a boundary only; adapt names and types to the existing code:
+### Avoid passing the database into an application operation
 
 ```go
-type Provider interface {
-    Transfer(ctx context.Context, req ProviderRequest) (ProviderResult, error)
+funds, err := ReadFunds(ctx, db, merchantID, sourceID)
+```
+
+The caller has to supply a SQL connection to run a business operation. This couples the entry point to PostgreSQL and makes the service boundary harder to exercise independently.
+
+### Inject the capability the service needs
+
+The following example shows a read-only slice. Use the repository's existing names and error contracts when implementing it.
+
+```go
+type fundsReader interface {
+    ReadFunds(ctx context.Context, merchantID, sourceID string) (Funds, error)
 }
 
-type Service struct {
-    provider Provider
+type FundsService struct {
+    store fundsReader
 }
 
-func NewService(provider Provider) *Service {
-    return &Service{provider: provider}
+func NewFundsService(store fundsReader) *FundsService {
+    return &FundsService{store: store}
+}
+
+func (s *FundsService) Read(ctx context.Context, merchantID, sourceID string) (Funds, error) {
+    return s.store.ReadFunds(ctx, merchantID, sourceID)
 }
 ```
 
-- Pass `context.Context` as the first argument to I/O operations. Do not store request contexts in structs.
-- Storage method names must communicate operations and guarantees, such as atomic claiming or conditional finalization. Do not hide transaction semantics behind a generic CRUD repository.
-- If a business decision requires multiple atomic database changes, express that requirement in the contract. The adapter must execute those changes in the same transaction.
-- Use explicit result types when callers need to distinguish a new transfer, an identical duplicate, and a conflicting payload.
-- Inject clocks or ID generators only when they materially affect tests or behavior.
-- Avoid base repositories, generic services, event buses, and unit-of-work frameworks until a demonstrated need exists.
+Construct the concrete store from the database handle in `cmd` and pass it to `NewFundsService`. Keep opening-balance initialization, reservation, and settlement behind the contracts of the workflows that own them.
 
-## 6. Protect transfer invariants
+### Map query columns at the adapter boundary
 
-### Idempotency
+```go
+type merchantFundsRow struct {
+    MerchantID      string `db:"merchant_id"`
+    SourceAccountID string `db:"source_account_id"`
+    OpeningAmount   int64  `db:"opening_amount"`
+    Available       int64  `db:"available"`
+    Held            int64  `db:"held"`
+}
 
-- A request is identified by `(merchant_id, reference_id)`. Different merchants may use the same reference.
-- Repeating a request with the same business payload returns the stored transfer. It must not create another outbound transfer.
-- Changing any of amount, account number, or bank code under the same identity is a conflict, not a new request. Map this to HTTP `409 Conflict`.
-- Compare against stored data using consistent normalization. Do not remove leading zeros from account numbers.
-- Database uniqueness constraints protect against concurrent requests. A preliminary `SELECT` alone is insufficient.
-- Do not recycle idempotency keys for different transfers. Define an explicit retention policy before deleting keys.
-- Use a stable provider reference for each transfer. Uniqueness constraints must follow the provider contract and project schema.
+func (s *PostgresStore) ReadFunds(ctx context.Context, merchantID, sourceID string) (Funds, error) {
+    var row merchantFundsRow
+    err := s.db.QueryRowContext(ctx, `
+        SELECT merchant_id, source_account_id, opening_amount, available, held
+        FROM merchant_funds
+        WHERE merchant_id = $1 AND source_account_id = $2`,
+        merchantID, sourceID,
+    ).Scan(&row.MerchantID, &row.SourceAccountID, &row.OpeningAmount, &row.Available, &row.Held)
+    if err != nil {
+        return Funds{}, err // Apply the repository's existing error mapping here.
+    }
+    return Funds{
+        MerchantID:      row.MerchantID,
+        SourceAccountID: row.SourceAccountID,
+        OpeningAmount:   row.OpeningAmount,
+        Available:       row.Available,
+        Held:            row.Held,
+    }, nil
+}
+```
 
-### Status and uncertainty
+Row models represent the columns an adapter reads or writes, including nullable fields when relevant. With `database/sql`, the query projection and `Scan` order determine the mapping. The `db` tags in the example document column names. Use explicit column projections and keep row models separate from API and application types. SQL migrations define the database types, defaults, indexes, and constraints.
 
-- Preserve the persisted statuses `PENDING`, `PROCESSING`, `SUCCESS`, and `FAILED` unless a design change is explicitly agreed upon.
-- `PENDING` means the transfer has not been claimed for submission. `PROCESSING` means it has been claimed and its final outcome is not yet known.
-- A timeout, HTTP 504, disconnected connection, or crash after claiming does not prove failure. Preserve uncertainty and reconcile.
-- A crash after claiming but before sending may be indistinguishable from a crash after the provider receives the request. Do not automatically mark it `FAILED` without trustworthy evidence.
-- Use `FAILED` only for definitive failures under the provider contract, or evidence that submission did not occur and will not occur.
-- `UNKNOWN` may describe the outcome to clients. It does not automatically require a new database status.
-- Do not refund or resubmit merely because a local deadline expired.
-- Finalization must be conditional and idempotent. Do not regress a final status or overwrite a final outcome with a delayed worker response. Escalate conflicting evidence for investigation.
+## 5. Database migrations
 
-### Concurrency and transactions
+Keep dbmate SQL migrations in two streams.
 
-- Claim transfers and change their statuses atomically, using conditional updates or row locking as appropriate to the existing implementation.
-- End database transactions before network calls. Do not hold row locks while waiting for providers.
-- Persist the transfer identity and required references before sending an outbound request.
-- Finalize using short transactions and checks for allowed current statuses.
-- Do not add a ledger, balance debits, or refunds unless they are within the project scope.
+```text
+database/
+  migrations/
+    transfer/    # Application database SQL
+    mockbank/    # Mock provider database SQL
+```
+
+When relocating existing migrations, preserve their filenames, version numbers, SQL contents, up/down directives, and dbmate history. Apply each stream to its own database. Update all consumers of the moved paths, including Docker build context and images, CI, local commands and scripts, startup checks, and test fixtures. During verification, check a fresh test database and an already-migrated database so dbmate neither misses migrations nor reapplies recorded versions.
+
+## 6. Transfer invariants
+
+### Identity and duplicate requests
+
+- Identify a transfer by `(merchant_id, reference_id)`. Preserve merchant scoping, the database uniqueness constraint, and the original provider reference.
+- Repeating the same request returns the stored transfer and does not create another outbound transfer. A different amount, destination account, or bank code under the same identity maps to HTTP `409 Conflict`. Compare using the existing normalization rules and retain leading zeros in account numbers.
+- Rely on database constraints for concurrent requests. Reuse of idempotency keys requires an explicit retention policy.
+
+### State, funds, and atomicity
+
+- Preserve the stored states `PENDING`, `PROCESSING`, `SUCCESS`, and `FAILED`. `PENDING` represents work that has not been claimed. `PROCESSING` represents claimed work awaiting a final outcome. `UNKNOWN` can describe uncertainty to callers without adding a persisted state.
+- Commit the claim, durable identity, and provider reference before provider I/O. Keep network calls outside database transactions and lock lifetimes.
+- Treat a timeout, HTTP 504, lost connection, cancellation, or interrupted claim as ambiguous when the provider might have applied the transfer. Keep the transfer `PROCESSING` with funds held in that case. Use `FAILED` only for a definitive failure under the provider contract or trustworthy evidence that submission did not occur and will not occur.
+- Finalize conditionally in a short transaction. Persist the state transition and associated funds effects atomically. Late and duplicate evidence must never overwrite a final outcome or move funds twice. Escalate conflicting evidence for investigation.
+- Preserve the existing lock order, lease ownership checks, and concurrency controls. Changes to debit, refund, ledger, or settlement scope require an explicit design decision.
 
 ### Retry and reconciliation
 
-- Retry outbound submissions only if the provider contract guarantees deduplication with the same reference, or definitive evidence establishes that the previous submission was not processed and a retry is safe.
-- A new reference does not resolve the risk of retrying a transfer with an unknown outcome.
-- Use inquiry for reconciliation when available, according to the provider contract. Otherwise, use authoritative periodic reports.
-- Absence from one report does not necessarily mean failure. Check the report's time coverage, completeness, and provider settlement rules.
-- Report imports must tolerate duplicate files or rows and validate references and relevant transaction attributes.
-- Workers must tolerate repeated and concurrent execution, with bounded retries/backoff and visibility into unresolved transfers.
-- Without final evidence, preserve the uncertain status and provide an investigation path. Do not invent a final outcome.
+- Reuse the stable reference for guarded submission. Require documented provider deduplication guarantees or definitive evidence that another submission is safe. Preserve any applicable lease, retention epoch, and resubmission window checks.
+- Prefer provider inquiry where available. Use authoritative reports according to their scope, time coverage, completeness, and settlement rules. Missing entries alone do not prove failure.
+- Make report imports safe to repeat. Verify provenance and relevant fields, and handle duplicate files or rows. Keep workers safe under repeated and concurrent execution with bounded retries, backoff, and a path for review when final evidence remains unavailable.
 
-## 7. Errors, timeouts, and resources
+## 7. Errors, resources, and observability
 
-- Distinguish business errors, definitive provider failures, uncertain provider outcomes, and internal errors.
-- Adapters translate external errors; handlers map business errors to HTTP. Do not use HTTP status codes as domain rules.
-- Wrap errors with context using `%w`. Use `errors.Is` or `errors.As` when callers need to distinguish error kinds.
-- Configure HTTP timeouts and I/O deadlines. Always close response bodies and limit body reads where relevant.
-- Client cancellation does not cancel a transfer already accepted by the provider. Recover through persisted state and workers, rather than untracked request goroutines.
-- Background workers have their own lifecycle context and controlled shutdown.
-- Logs must connect transfer IDs/references, operations, and outcomes without exposing credentials or full account numbers.
+Keep business errors, final provider outcomes, ambiguous outcomes, and infrastructure failures distinguishable. Adapters translate infrastructure details before the handler maps outcomes to HTTP. Wrap causes with `%w` where callers need `errors.Is` or `errors.As`.
 
-## 8. Testing strategy
+Configure explicit I/O timeouts, close HTTP response bodies, and limit reads where appropriate. Give workers their own lifecycle context and controlled shutdown. Recover persisted work through the worker after request cancellation. Log transfer references, operations, and outcomes without credentials or full account numbers.
 
-| Area | Test type | Required evidence |
-| --- | --- | --- |
-| Business rules | Unit | Amount validation, payload mismatches, and status transitions. |
-| Service | Unit with small fakes | Timeouts remain unresolved; duplicates do not trigger resubmission; dependency errors are handled correctly. |
-| Handler | `httptest` | Parsing, format validation, error/status mapping, and response contracts. |
-| Provider HTTP | `httptest.Server` | Response mapping, timeout/cancellation, invalid bodies, and uncertain outcomes. |
-| PostgreSQL | Integration with PostgreSQL | Unique constraints, atomic claiming, rollback, conditional updates, and concurrent requests. |
-| Reconciliation | Unit and integration at appropriate boundaries | Final evidence, duplicate reports, incomplete reports, and repeated finalization. |
+## 8. Testing and review
 
-- Test behavior and invariants, not private method call sequences or internal struct layouts.
-- Fakes must realistically represent the semantics under test. Mock storage does not prove row locking or atomicity.
-- Use channels, barriers, or explicit synchronization for concurrency tests. Do not use `time.Sleep` to guess when a goroutine has finished. Deadlines may prevent tests from hanging.
-- Isolate integration test data. Never run tests against production databases or report skipped tests as passed.
-- Add regression tests for transfer behavior changes and bug fixes. Renaming or moving files without behavior changes does not require new tests.
-- Use the race detector for concurrency changes. Limit race-free claims to paths actually exercised by tests.
+| Boundary | Verify |
+| --- | --- |
+| Application services | Business validation, duplicate handling, ambiguous outcomes, and dependency errors using small fakes with realistic semantics. |
+| HTTP and provider adapters | Input and response contracts, error mapping, timeouts, cancellation, and malformed provider responses using `httptest`. |
+| PostgreSQL | Uniqueness, merchant isolation, rollback, atomic claiming, conditional updates, and concurrent funds effects against PostgreSQL. |
+| Reconciliation | Verified and incomplete reports, duplicate imports, and concurrent or repeated finalization. |
 
-## 9. Coding agent workflow
+Test observable behavior and invariants. Use channels, barriers, or explicit completion signals to coordinate concurrent tests. Use an isolated test database and put a deadline on asynchronous waits. Add or update focused regression tests when changing behavior or closing a concrete coverage gap.
 
-1. Read repository instructions, the relevant transfer workflow, migrations, and existing tests.
-2. Identify affected invariants and the smallest change that satisfies the requirement.
-3. Implement within the nearest relevant feature. Preserve existing style and dependencies where adequate.
-4. Add or update tests for affected behavior. Do not expand the scope into unnecessary refactoring.
-5. Format changed Go files and run relevant verification.
-6. Report changes, verification results, skipped tests and their reasons, and remaining limitations.
-
-Baseline checks, adapted to how the repository enables integration tests:
+Follow the repository's CI and local verification instructions. Typical commands include:
 
 ```sh
 go test ./...
 go vet ./...
-# Run for concurrency changes; ensure relevant integration tests are enabled.
 go test -race ./...
+go test -tags=integration ./...
 ```
 
-Do not claim integration tests passed when the database was unavailable or tests were skipped. Do not add dependencies or abstractions solely to make tests easier; assess responsibility boundaries first.
+Set up the repository's isolated PostgreSQL and dbmate fixtures before integration testing. For relevant concurrency changes, use the race detector with those integration tests enabled. Report the exact commands, results, skipped checks, and blockers.
 
-## 10. Review checklist
+## 9. Coding workflow
 
-- [ ] A feature change can be traced through closely located code.
-- [ ] Handlers, services, and adapters have clear responsibilities.
-- [ ] Business logic does not depend on HTTP, SQL, or concrete provider adapters.
-- [ ] Interfaces are small, consumer-owned, and have explicit semantics.
-- [ ] No unnecessary forwarding layers or speculative abstractions were introduced.
-- [ ] Database guarantees protect idempotency and concurrent requests.
-- [ ] Timeouts and cancellation are not treated as proof of transfer failure.
-- [ ] No network calls occur within database transactions that hold locks.
-- [ ] Retries and finalization follow evidence and provider contracts.
-- [ ] Tests verify behavior, including affected failure paths.
-- [ ] Async tests do not use sleeps for synchronization.
-- [ ] Comments explain reasons or invariants that are not obvious from the code.
+1. Read `AGENTS.md`, this document, and the applicable business, provider, and database contracts. Trace the active entry points, queries, and tests.
+2. Propose one reviewable slice with the affected constructors, dependency contracts, required invariants, and verification steps. For a plan-only request, stop after the proposal.
+3. Once implementation is requested, make the scoped change. With multi-agent orchestration, have the planner propose the design, the design reviewer check it against the code, and the implementer own edits.
+4. Review the actual diff and run the relevant checks. When a verifier agent is available, give it the acceptance criteria and current diff for independent review. Route actionable failures back to the implementer and verify the updated patch.
+5. Finish when the acceptance criteria have evidence or when a concrete blocker prevents verification. Report the blocker and the missing evidence. Count only checks that ran and passed.
 
-## 11. Repository adoption
-
-Save this document as `ARCHITECTURE_RULES.md` in the repository root. To make coding agents aware of these rules, add the following to the existing `AGENTS.md` without overwriting other instructions:
-
-```md
-For transfer implementation and code review, read and follow ARCHITECTURE_RULES.md.
-Make incremental changes. Do not refactor the entire repository merely to match the example structure.
-```
-
-If these rules conflict with existing behavior, identify the differences first. Contract or schema changes must be explicit and supported by appropriate verification. User instructions and more specific repository instructions take precedence.
+Keep this file at the repository root. Preserve the existing `AGENTS.md` instructions and ensure they direct developers and coding agents to read `ARCHITECTURE_RULES.md` before planning, implementing, or reviewing architecture changes.
